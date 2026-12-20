@@ -1,0 +1,28 @@
+{
+  "basic": {
+    "context": "32k",
+    "engine": {}
+  },
+  "daily": {
+    "context": "64k",
+    "engine": {
+      "prompt-cache": 2,
+      "prompt-cache-every": 16384,
+      "conversation-cache-mib": 768,
+      "conversation-cache-min-free-mib": 2560,
+      "conversation-spill-mib": 0
+    }
+  },
+  "agent": {
+    "context": "128k",
+    "engine": {
+      "prompt-cache": 2,
+      "prompt-cache-every": 16384,
+      "conversation-cache-mib": 1536,
+      "conversation-cache-min-free-mib": 2560,
+      "conversation-cache-swap-block-mib": 8,
+      "conversation-spill-mib": 0,
+      "vram-reserve-mib": 1100
+    }
+  }
+}

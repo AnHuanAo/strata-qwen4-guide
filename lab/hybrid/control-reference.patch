@@ -1,0 +1,836 @@
+diff --git a/serve/session_cache.py b/serve/session_cache.py
+--- a/serve/session_cache.py
++++ b/serve/session_cache.py
+@@ -72,6 +72,10 @@
+         def arg(name, default):
+             return int(args[args.index(name) + 1]) if name in args else default
+         self.floor = arg("--conversation-cache-min-free-mib", 2560)
++        self.store.capture_floor = max(2560, self.floor)
++        self.exchange = (arg("--conversation-cache-swap-block-mib", 0) > 0
++                         and options.get("guard_agent_capture", False))
++        self.agent_departed = None
+         self.budget = arg("--conversation-cache-mib", None)
+         self.owner = None
+         if "harness" in options:
+@@ -91,6 +95,18 @@
+         self.pending_sid = None
+         self.store.protected = self._protected
+         self.retry = 0
++        self.agent_cache = None
++        scratch = options.get("agent_scratch")
++        if (scratch and self.adapter and getattr(service.engine,"delta_capture",False)
++                and getattr(service.engine,"switch_capture",False)):
++            from serve.agent_checkpoint import AgentCheckpoints
++            try:
++                daily = options.get("agent_daily_bytes", 8 << 30)
++                if type(daily) is not int or not 0 < daily <= 8 << 30:
++                    raise ValueError("invalid agent write budget")
++                self.agent_cache = AgentCheckpoints(scratch, daily=daily)
++            except (ValueError, OSError) as exc:
++                print("[agent-cache] disabled", type(exc).__name__, flush=True)
+ 
+     def _protected(self):
+         keep = {self.pending_sid,self.loading_name}
+@@ -164,6 +180,8 @@
+                         self.idle_since = time.monotonic()
+                         continue
+                 now = time.monotonic()
++                if self.agent_cache:
++                    self._safe(self.agent_cache.expire)
+                 for sid, (key, expiry) in list(self.watching.items()):
+                     if now > expiry:
+                         self.watching.pop(sid,None)
+@@ -194,6 +212,8 @@
+             event = self.adapter.committed(key,self.model_name)
+             changed = event and self.store.advance(sid,*event)
+             if changed:
++                if self.agent_cache:
++                    self._safe(self.agent_cache.forget, sid)
+                 self.seen.pop(sid,None)
+                 if self.owner and self.owner[0] == sid and self.active_ms < event[0]:
+                     self.owner = None
+@@ -224,7 +244,11 @@
+         ids = {row[0] for row in self.store.db.execute("SELECT sid FROM snapshots UNION SELECT sid FROM kv_epochs")}
+         if self.active:
+             ids.add(self.active[0])
++        if self.agent_cache:
++            ids.update(self.agent_cache.entries)
+         for sid in self.adapter.deleted(ids):
++            if self.agent_cache:
++                self._safe(self.agent_cache.forget, sid)
+             self.seen.pop(sid, None)
+             self.checked.pop(sid,None)
+             self.watching.pop(sid,None)
+@@ -253,6 +277,8 @@
+                 self.store.idle_save = self.store.stream_window = False
+ 
+     def drain(self):
++        if self.agent_cache:
++            self._safe(self.agent_cache.reset)
+         writer = self.store.writer
+         if writer:
+             writer.drain()
+@@ -268,6 +294,8 @@
+         if self.store.writer:
+             with self.service.fifo:
+                 self.drain()
++        if self.agent_cache:
++            self._safe(self.agent_cache.close)
+ 
+     def flush(self):
+         engine = self.service.engine
+@@ -374,12 +402,26 @@
+             return None
+         if now["refused_total"] > base["refused_total"]:
+             return False
+-        if not (now["parks"] == base["parks"]+1 and now["restores"] == base["restores"]
+-                and now["parked"] and now["last_event"] == "parked"
+-                and now["evictions"] == base["evictions"]):
++        if not (now["parks"] == base["parks"]+1 and now["parked"]):
++            return None
++        if now["restores"] == base["restores"] and now["last_event"] == "parked":
++            # Publishing a new park may evict an unrelated older entry.
++            # Only relax the unchanged-evictions rule on an exact accounting.
++            evicted = now["evictions"] - base["evictions"]
++            if evicted and not (self.exchange and 0 < evicted <= base.get("parked", 0)
++                    and now["parked"] + evicted == base["parked"] + 1):
++                return None
++            parked = now["last_tokens"]
++        elif (self.exchange and now["last_event"] == "restored"
++              and now["evictions"] == base["evictions"]
++              and now["restores"] == base["restores"]+1
++              and now.get("exchange_park") == now["parks"]
++              and now.get("exchange_prior_restores") == base["restores"]):
++            parked = now.get("exchange_tokens")
++        else:
+             return None
+         _,count,exact,_ = ticket
+-        if not count <= (now["last_tokens"] or 0) <= len(ids):
++        if not count <= (parked or 0) <= len(ids):
+             return None
+         n = int(exact.split(":")[1]) if exact.startswith("v1:") else 0
+         return bool(images)==bool(n) and len(images)>=n and identity(ids,count,images[:n])==exact
+@@ -394,6 +436,7 @@
+ 
+     def _before(self, req, ids, media, image_keys=None, cancel=None):
+         self.idle_since = time.monotonic()
++        interrupted = self.pending
+         self.store.last_lookup = "resident_hint"
+         self.prior_stats = getattr(self.service.engine,"last",None)
+         if self.pending and self.pending_sid:
+@@ -446,19 +489,61 @@
+         if sid:
+             self.return_main = self.departed = None
+         self.store.switching = bool((owner and owner[0] != sid) or returning)
++        bridge = self.agent_cache
++        child_hint = None
++        saved = False
++        source = None
++        if bridge:
++            eligible = (not media and not warm and not interrupted and not self.selection
++                        and not getattr(cancel,"dsh_summary",False)
++                        and not getattr(cancel,"dsh_warm",False))
++            source = self._safe(bridge.begin,self,key,sid,ids,eligible)
++            if not bridge.pending:
++                self.agent_departed = None
++            if source:
++                if self.exchange:
++                    if (not sid and self.agent_departed
++                            and self.agent_departed[0][0] == bridge.pending.role.sid):
++                        child_hint = self._park_hint(self.agent_departed,ids,images)
++                    self.agent_departed = ((source.role.sid,source.length,source.prefix,False),
++                                           self._park_stats())
++                both = (self.budget is not None and self.budget >= 0 and
++                        512 + (source.length+len(ids))//64 > self.budget)
++                # If there is room for an ordinary park, the first departure
++                # can stay entirely in memory. On tight switches, freeze an
++                # independent prefix before a disk restore can overwrite it.
++                pressure = self._pressure(source.length)
++                if self.exchange and not pressure:
++                    both = both and (child_hint is False or bridge.pending.covered)
++                saved = self._safe(bridge.capture,self,source,both or pressure)
+         if (self.adapter and owner and owner[0] != sid
+                 and self.store.cfg.get("pressure_fallback", True)
+                 and self._pressure(owner[1])):
+             # Only a previously verified main can own the live slot. Never
+             # attribute the next request's state to it, even if SAVE fails.
+             print("[sessions] RAM pressure, checking main snapshot", owner[1], flush=True)
+-            self.flush()
++            if not saved:
++                self.flush()
+             # The usual recent-key heuristic would suppress a disk lookup
+             # even if native parking failed. Allow a verified older prefix too.
+             self.seen.pop(owner[0], None)
+         elif sid and self.active and self.active[0] != sid:
+             self.flush()
+         self.active = None
++        # A completed park gives native matching the first opportunity. Loading
++        # a stale disk base here would overwrite the live child before it parks.
++        native_hint = self._park_hint(departed,ids,images) if departed else None
++        if source and bridge and native_hint is not True and child_hint is not True:
++            depth = self._safe(bridge.restore,self)
++            if depth:
++                self.store.last_lookup = "agent_checkpoint"
++                if not sid:
++                    return None
++                self.seen[sid] = (images,depth)
++                self.seen.move_to_end(sid)
++                if len(self.seen)>self.resident:
++                    self.seen.popitem(last=False)
++                return sid,len(ids),identity(ids,len(ids),images),sid in self.fresh
+         if not sid:
+             self.store.last_lookup = "untracked"
+             if media:
+@@ -485,7 +570,7 @@
+                 print("[sessions] preload prefix matched",warm["count"],flush=True)
+                 return sid,len(ids),exact,sid in self.fresh
+         if departed:
+-            hint = self._park_hint(departed,ids,images)
++            hint = native_hint
+             if hint is True:
+                 self.store.last_lookup = "native_park_hint"
+                 self.seen[sid] = (images,departed[0][1])
+@@ -539,6 +624,16 @@
+         if not self.adapter or not getattr(self.service.engine,"delta_capture",False):
+             return False
+         sid,count,exact,_ = ticket
++        if self.exchange:
++            # Even when one snapshot fits, occupying that RAM until the
++            # background writer finishes can prevent the immediate next park.
++            available = available_mib()
++            if available is not None and available < self.floor + 2*(256+(count+63)//64):
++                return False
++        if self.store.cfg.get("guard_agent_capture") and self._pressure(count):
++            # Early SAVE may reclaim an already parked child before its own
++            # mapping is rejected. A normal idle save remains scheduled.
++            return False
+         if count < max(8192,self.store.cfg.get("min_tokens",8192)):
+             return False
+         if self.service.status.get("queued") or self.service.draining:
+@@ -558,6 +653,8 @@
+         return (available_mib() or 0)>=2624
+ 
+     def complete(self, ticket):
++        if self.agent_cache:
++            self.agent_cache.complete()
+         self._trace(ticket)
+         self.idle_since = time.monotonic()
+         self.pending_sid = None
+diff --git a/serve/server.py b/serve/server.py
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -801,6 +801,12 @@
+                 if m.group(1) != "skipped":
+                     st["parks" if m.group(1) == "parked" else "restores"] += 1
+                     st["last_event"], st["last_tokens"], st["last_at"] = m.group(1), int(m.group(2)), now
++                    # A successful symmetric swap emits two lines. The following
++                    # restore describes the other side, not what was parked.
++                    if m.group(1) == "parked" and " tokens by host K/V exchange;" in line:
++                        st["exchange_park"] = st["parks"]
++                        st["exchange_prior_restores"] = st["restores"]
++                        st["exchange_tokens"] = st["last_tokens"]
+                 else:
+                     self._refused("put")
+                 continue
+diff --git a/serve/switch_io.py b/serve/switch_io.py
+--- a/serve/switch_io.py
++++ b/serve/switch_io.py
+@@ -312,6 +312,13 @@
+                     return "defer"
+                 self.delta_backoff.pop(key,None)
+             else:
++                if (store.cfg.get("guard_agent_capture") and store.child_departure
++                        and not store.stream_window and
++                        (not free or free < getattr(store, "capture_floor", 2560) + 256 + (count+63)//64)):
++                    # A full @srm: mapping over 128 MiB needs the normal
++                    # reserve even on a switch. Avoid destructive preflight.
++                    print("[sessions] leave parked entries intact",count,flush=True)
++                    return "defer"
+                 if room < (96*M + count*10000):
+                     return "defer" if old or prev else None
+                 try:
+diff --git a/serve/agent_checkpoint.py b/serve/agent_checkpoint.py
+new file mode 100644
+--- /dev/null
++++ b/serve/agent_checkpoint.py
+@@ -0,0 +1,295 @@
++"""Opt-in short-lived agent checkpoints. All calls are under Service.fifo."""
++from collections import OrderedDict
++from dataclasses import dataclass
++from pathlib import Path
++import hashlib
++import io
++import json
++import re
++import shutil
++import sqlite3
++from contextlib import closing
++import tempfile
++import time
++import uuid
++
++from serve.session_store import digest, identity, checksum
++
++M = 1 << 20
++KEY = re.compile(r"(?:session-)?[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
++
++
++@dataclass(frozen=True)
++class Role:
++    sid: str
++    parent: str | None
++
++
++@dataclass
++class Turn:
++    role: Role
++    length: int
++    prefix: str
++    gen: int
++    revision: int
++    covered: bool
++
++
++@dataclass
++class Entry:
++    turn: Turn
++    path: Path
++    size: int
++    sha: str
++    touched: float
++
++
++def classify(adapter, key, main):
++    """Only direct, locally proven delegation. No projections or message fields."""
++    if not isinstance(key, str) or not KEY.fullmatch(key):
++        return
++    if main:
++        if digest(key) == main:
++            return Role(main, None)
++        return
++    pair = getattr(adapter, "known", {}).get(key)
++    if not pair or pair[1]:
++        return
++    path = pair[0]
++    if path.is_symlink() or not path.is_file():
++        return
++    try:
++        import zstandard
++    except ImportError:
++        return
++    try:
++        with path.open("rb") as src, zstandard.ZstdDecompressor().stream_reader(src) as data:
++            header = json.loads(io.BufferedReader(data).readline(65536))
++    except (OSError, ValueError, zstandard.ZstdError):
++        return
++    if (not isinstance(header, dict) or header.get("type") != "session"
++            or header.get("id") != key or type(header.get("delegationDepth")) is not int
++            or header.get("delegationDepth") != 1):
++        return
++    parent = header.get("parentSession")
++    if not isinstance(parent, str) or not KEY.fullmatch(parent) or parent == key:
++        return
++    return Role(digest(key), digest(parent))
++
++
++def related(a, b):
++    return a.sid != b.sid and (a.parent == b.sid or b.parent == a.sid or
++                                (a.parent is not None and a.parent == b.parent))
++
++
++class Window:
++    """Per trusted directory. Reserve before native I/O, including failed saves.
++    A crash retains the conservative debit. No keys, paths or content are logged.
++    """
++    def __init__(self, root, limit):
++        self.db = root / ".strata-agent-usage-v1.sqlite3"
++        self.limit = limit
++
++    def connect(self):
++        if self.db.is_symlink() or (self.db.exists() and
++                (not self.db.is_file() or self.db.stat().st_nlink != 1)):
++            raise ValueError("unsafe usage ledger")
++        return sqlite3.connect(self.db, timeout=0.05)
++
++    def reserve(self, amount):
++        with closing(self.connect()) as conn, conn:
++            conn.execute("BEGIN IMMEDIATE")
++            conn.execute("CREATE TABLE IF NOT EXISTS debits (at REAL, size INTEGER, id TEXT PRIMARY KEY)")
++            now = time.time()
++            conn.execute("DELETE FROM debits WHERE at <= ?", (now-86400,))
++            used = conn.execute("SELECT COALESCE(SUM(size), 0) FROM debits").fetchone()[0]
++            if amount <= 0 or used < 0 or used + amount > self.limit:
++                return None
++            token = uuid.uuid4().hex
++            conn.execute("INSERT INTO debits VALUES (?,?,?)", (now, amount, token))
++            return token
++
++    def settle(self, token, size):
++        with closing(self.connect()) as conn, conn:
++            conn.execute("UPDATE debits SET size = ? WHERE id = ?", (size, token))
++
++
++class AgentCheckpoints:
++    """Use a base per active role, never one file per turn. Never change native RAM limits."""
++    def __init__(self, parent, capacity=4096*M, budget=8192*M, ttl=900, threshold=24576, daily=None):
++        base = Path(parent)
++        if not base.is_absolute() or not base.is_dir() or base.is_symlink() or base.is_junction():
++            raise ValueError("invalid agent checkpoint root")
++        self.tmp = tempfile.TemporaryDirectory(prefix="strata-agent-", dir=base)
++        self.root = Path(self.tmp.name)
++        self.capacity, self.budget, self.ttl = capacity, budget, ttl
++        self.window = Window(base, daily) if daily is not None else None
++        self.threshold = threshold
++        self.entries = OrderedDict()
++        self.live = self.pending = None
++        self.gen = None
++        self.written = 0
++        self.cool = {}
++        self.io_retry = 0
++        self.io_failures = 0
++        self.hits = 0
++        self.count = 0
++
++    def remove(self, key):
++        item = self.entries.get(key)
++        if item:
++            item.path.unlink(missing_ok=True)
++            del self.entries[key]
++
++    def forget(self, sid):
++        def invalid(t):
++            return t and sid in (t.role.parent, t.role.sid)
++        if invalid(self.live):
++            self.live = None
++        if invalid(self.pending):
++            self.pending = None
++        for k, item in list(self.entries.items()):
++            if invalid(item.turn):
++                self.remove(k)
++
++    def failed(self, exc):
++        if isinstance(exc, OSError) or getattr(exc, 'kind', '') == 'io':
++            self.io_failures = min(4, self.io_failures + 1)
++            self.io_retry = time.monotonic() + min(300, 45 * 2 ** (self.io_failures-1))
++
++    def expire(self):
++        now = time.monotonic()
++        for key, item in list(self.entries.items()):
++            if now - item.touched >= self.ttl:
++                self.remove(key)
++        self.cool = {k: end for k, end in self.cool.items() if end > now}
++
++    def reset(self):
++        self.live = self.pending = None
++        for key in list(self.entries):
++            self.remove(key)
++        self.cool.clear()
++
++    def close(self):
++        self.reset()
++        self.tmp.cleanup()
++
++    def begin(self, cache, key, main, ids, allow):
++        outgoing, self.live, self.pending = self.live, None, None
++        self.expire()
++        engine = cache.service.engine
++        if self.gen != engine.gen:
++            self.reset()
++            self.gen = engine.gen
++            outgoing = None
++        if not allow or not engine.alive() or cache.service.draining:
++            return
++        role = classify(cache.adapter, key, main)
++        if not role:
++            return
++        existing = self.entries.get(role.sid)
++        covered = bool(existing and existing.turn.role == role and
++                       len(ids) >= existing.turn.length and
++                       identity(ids, existing.turn.length) == existing.turn.prefix)
++        if existing and not covered:
++            self.remove(role.sid)
++        self.pending = Turn(role, len(ids), identity(ids, len(ids)), self.gen, cache.slot_revision, covered)
++        if not outgoing or outgoing.gen != self.gen or outgoing.revision + 1 != cache.slot_revision:
++            return
++        if not related(outgoing.role, role):
++            return
++        return outgoing
++
++    def complete(self):
++        self.live, self.pending = self.pending, None
++
++    def capture(self, cache, outgoing, pressure):
++        key = outgoing.role.sid
++        if not pressure or outgoing.length < self.threshold:
++            return False
++        prior = self.entries.get(key)
++        if prior and outgoing.covered and outgoing.length - prior.turn.length < 8192:
++            return True
++        if max(self.io_retry, self.cool.get(key, 0)) > time.monotonic():
++            return False
++        # Bound writes, including a replacement, and leave free space on the local device.
++        bound = (384*M + 16500*outgoing.length)
++        if (self.written + bound > self.budget or bound > self.capacity
++                or shutil.disk_usage(self.root).free < bound + 8*1024*M):
++            return False
++        need = bound + sum(item.size for item in self.entries.values()) - self.capacity
++        victims = []
++        for k,item in self.entries.items():
++            if need <= 0:
++                break
++            if k not in (self.pending.role.sid,key):
++                victims.append(k)
++                need -= item.size
++        if need > 0:
++            return False
++        debit = self.window.reserve(bound) if self.window else None
++        if self.window and not debit:
++            return False
++        for k in victims:
++            self.remove(k)
++        path = self.root / (uuid.uuid4().hex + ".bin")
++        start = time.monotonic()
++        published = False
++        try:
++            result = cache.service.engine.session_file("save", "@switch:" + str(path))
++            if path.is_symlink() or not path.is_file():
++                return False
++            size = path.stat().st_size
++            self.written += size
++            if (result.get("tokens", -1) < outgoing.length or result.get("bytes") != size
++                    or not 0 < size <= bound or cache.service.engine.gen != outgoing.gen):
++                return False
++            if self.window:
++                self.window.settle(debit, size)
++            item = Entry(outgoing, path, size, checksum(path), time.monotonic())
++            if prior:
++                self.remove(key)
++            self.entries[key] = item
++            self.count += 1
++            published = True
++            self.io_failures = self.io_retry = 0
++            print("[agent-cache] save", outgoing.length, size, round((time.monotonic()-start)*1000), flush=True)
++            return True
++        except (OSError, ValueError) as exc:
++            self.failed(exc)
++            raise
++        finally:
++            if not published:
++                self.cool[key] = time.monotonic() + 45
++                path.unlink(missing_ok=True)
++
++    def restore(self, cache):
++        turn = self.pending
++        if not turn or not turn.covered:
++            return
++        key = turn.role.sid
++        item = self.entries.get(key)
++        if not item or item.turn.gen != cache.service.engine.gen or item.turn.role != turn.role:
++            return
++        start = time.monotonic()
++        path = item.path
++        if (path.is_symlink() or not path.is_file() or path.stat().st_size != item.size
++                or checksum(path) != item.sha):
++            self.remove(key)
++            return
++        try:
++            result = cache.service.engine.session_file("restore", "@switch:" + str(path))
++        except (OSError, ValueError) as exc:
++            self.failed(exc)
++            if getattr(exc, "kind", "") != "memory":
++                self.remove(key)
++            raise
++        if (result.get("tokens", -1) < item.turn.length or result.get("bytes") != item.size
++                or cache.service.engine.gen != item.turn.gen):
++            self.remove(key)
++            return
++        self.hits += 1
++        item.touched = time.monotonic()
++        self.entries.move_to_end(key)
++        print("[agent-cache] restore", item.turn.length, round((item.touched-start)*1000), flush=True)
++        return item.turn.length
+diff --git a/tests/test_agent_checkpoint.py b/tests/test_agent_checkpoint.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_agent_checkpoint.py
+@@ -0,0 +1,280 @@
++import json,uuid
++from pathlib import Path
++from types import SimpleNamespace
++from unittest import TestCase,mock
++import zstandard
++import test_menu
++from serve.agent_checkpoint import AgentCheckpoints, Role, related, Window
++from serve.session_store import digest
++
++
++class Agent(TestCase):
++    def setUp(self):
++        test_menu.Menu.setUp(self)
++        c=self.c
++        self.assertIsNone(c.agent_cache)
++        self.br=c.agent_cache=AgentCheckpoints(self.root,threshold=3)
++        self.addCleanup(self.br.close)
++        self.A,self.B,self.C,self.D=[str(uuid.uuid4()) for _ in range(4)]
++        self.header=self.root/'child.zstd'
++        self.header.write_bytes(zstandard.ZstdCompressor().compress((json.dumps(
++            dict(type="session",id=self.B,parentSession=self.A,delegationDepth=1))+"\n").encode()))
++        c.adapter=SimpleNamespace(known={self.B:(self.header,False)},
++            resolve=lambda k:digest(k) if k in (self.A,self.D) else None)
++        self.calls.clear()
++        def io(op,p):
++            self.calls.append(op)
++            path=Path(p.removeprefix('@switch:'))
++            if op=='save':path.write_bytes(b'test')
++            return dict(tokens=10,bytes=4)
++        c.service.engine.session_file=io
++        c.store.cfg.update(min_tokens=10000)
++        c.active=c.owner=None
++        c.budget=1
++        c.store.cfg['guard_agent_capture']=True
++    def turn(self,key,ids=None,media=False,cancel=None,finish=True):
++        t=self.c.before(dict(prompt_cache_key=key),ids or [1,2,3],media,cancel=cancel)
++        if finish:self.c.complete(t)
++        return t
++    def pair(self):
++        self.turn(self.A)
++        self.turn(self.B,[3,4,5])
++
++    def test_round_trip(self):
++        self.pair()
++        self.turn(self.A,[1,2,3,4])
++        self.assertIsNone(self.turn(self.B,[3,4,5,6]))
++        self.assertIsNone(self.c.owner)
++        self.assertEqual(self.calls,['save','save','restore','restore'])
++        self.assertEqual(self.br.written,8)
++        self.assertEqual(self.br.hits,2)
++    def test_same_session(self):
++        self.turn(self.A)
++        self.turn(self.A,[1,2,3,4])
++        self.assertEqual(self.calls,[])
++    def test_main_to_main(self):
++        self.turn(self.A);self.turn(self.D)
++        self.assertEqual(self.calls,[])
++    def test_unproven(self):
++        self.turn(self.A);self.turn(self.C)
++        self.assertEqual(self.calls,[])
++    def test_other_parent(self):
++        self.turn(self.D);self.turn(self.B)
++        self.assertEqual(self.calls,[])
++    def test_summary(self):
++        self.turn(self.A);self.turn(self.B,cancel=SimpleNamespace(dsh_summary=True))
++        self.assertEqual(self.calls,[])
++    def test_media(self):
++        self.turn(self.A);self.turn(self.B,media=True)
++        self.assertEqual(self.calls,[])
++    def test_invalid_header(self):
++        self.header.write_bytes(b'bad')
++        self.pair()
++        self.assertEqual(self.calls,[])
++    def test_interrupted(self):
++        self.turn(self.A,finish=False);self.turn(self.B)
++        self.assertEqual(self.calls,[])
++    def test_different_generation(self):
++        self.pair();self.c.service.engine.gen+=1
++        self.turn(self.A)
++        self.assertEqual(self.calls,['save'])
++        self.assertFalse(self.br.entries)
++    def test_prefix(self):
++        self.pair();self.turn(self.A,[1,2,4,5])
++        self.assertNotIn('restore',self.calls)
++        self.assertNotIn(digest(self.A),self.br.entries)
++    def test_shorter(self):
++        self.pair();self.turn(self.A,[1,2])
++        self.assertNotIn('restore',self.calls)
++    def test_corruption(self):
++        self.pair();self.br.entries[digest(self.A)].path.write_bytes(b'xxxx')
++        self.turn(self.A)
++        self.assertNotIn('restore',self.calls)
++    def test_expiry(self):
++        self.pair();self.br.entries[digest(self.A)].touched-=1000
++        self.turn(self.A)
++        self.assertNotIn('restore',self.calls)
++    def test_unload(self):
++        self.pair();self.c.drain()
++        self.assertFalse(self.br.entries)
++        self.assertEqual(list(self.br.root.iterdir()),[])
++    def test_change_live_slot(self):
++        self.turn(self.A);self.c.slot_revision+=1;self.turn(self.B)
++        self.assertEqual(self.calls,[])
++    def test_admission(self):
++        self.br.capacity=1;self.pair()
++        self.assertEqual(self.calls,[])
++    def test_budget(self):
++        self.br.budget=1;self.pair()
++        self.assertEqual(self.calls,[])
++    def test_io_failure(self):
++        self.c.service.engine.session_file=mock.Mock(side_effect=OSError())
++        self.pair()
++        self.assertFalse(self.br.entries)
++    def test_engine_failure_not_hidden(self):
++        class Died(Exception):pass
++        self.c.service.engine.session_file=mock.Mock(side_effect=Died())
++        with self.assertRaises(Died):self.pair()
++    def test_relationship(self):
++        self.assertTrue(related(Role('a','c'),Role('b','c')))
++        self.assertFalse(related(Role('a','b'),Role('bigger','other')))
++        self.assertFalse(related(Role('a',None),Role('b',None)))
++    def test_deleted_parent_invalidates_children(self):
++        self.pair();self.turn(self.A)
++        self.assertEqual(len(self.br.entries),2)
++        self.br.forget(digest(self.A))
++        self.assertFalse(self.br.entries)
++        self.assertIsNone(self.br.live)
++    def test_delete_child_keeps_parent(self):
++        self.pair();self.turn(self.A)
++        self.br.forget(digest(self.B))
++        self.assertEqual(list(self.br.entries),[digest(self.A)])
++    def test_directory_failure_backoff(self):
++        writer=mock.Mock(side_effect=PermissionError())
++        self.c.service.engine.session_file=writer
++        self.pair()
++        self.turn(self.A);self.turn(self.B)
++        self.assertEqual(writer.call_count,1)
++        self.assertEqual(self.br.io_failures,1)
++        self.assertEqual(self.br.written,0)
++    def test_restore_error(self):
++        self.pair()
++        writer=self.c.service.engine.session_file
++        self.c.service.engine.session_file=lambda op,path:writer(op,path) if op=='save' else (_ for _ in ()).throw(OSError())
++        self.turn(self.A)
++        self.assertNotIn(digest(self.A),self.br.entries)
++        self.assertEqual(self.br.hits,0)
++    def test_prefer_resident(self):
++        self.pair()
++        self.assertIsNotNone(self.c.departed)
++        with mock.patch.object(self.c,'_park_hint',return_value=True):
++            self.turn(self.A)
++        self.assertEqual(self.calls,['save','save'])
++        self.assertEqual(self.c.store.last_lookup,'native_park_hint')
++    def test_unknown_adapter(self):
++        del self.c.adapter.known
++        self.pair()
++        self.assertFalse(self.calls)
++    def test_bad_result(self):
++        writer=self.c.service.engine.session_file
++        def wrong(op,p):
++            writer(op,p)
++            return {}
++        self.c.service.engine.session_file=wrong
++        self.pair()
++        self.assertEqual(self.br.written,4)
++        self.assertFalse(self.br.entries)
++        self.assertFalse(list(self.br.root.iterdir()))
++    def test_disk_reserve(self):
++        with mock.patch('serve.agent_checkpoint.shutil.disk_usage',return_value=SimpleNamespace(free=1)):
++            self.pair()
++        self.assertFalse(self.calls)
++    def test_restart_debit(self):
++        w=Window(self.root, 1000)
++        tag=w.reserve(900)
++        self.assertTrue(tag)
++        another=Window(self.root, 1000)
++        self.assertIsNone(another.reserve(101))
++        w.settle(tag,500)
++        self.assertTrue(another.reserve(500))
++        self.assertFalse(w.reserve(1))
++    def test_expired_debit(self):
++        w=Window(self.root, 900)
++        with mock.patch('serve.agent_checkpoint.time.time',return_value=1000):
++            self.assertTrue(w.reserve(900))
++        with mock.patch('serve.agent_checkpoint.time.time',return_value=87399):
++            self.assertIsNone(w.reserve(1))
++        with mock.patch('serve.agent_checkpoint.time.time',return_value=87400):
++            self.assertTrue(w.reserve(900))
++    def test_no_eviction_when_budget_refuses(self):
++        self.pair()
++        self.br.window=Window(self.root,1)
++        self.turn(self.A)
++        self.assertEqual(self.calls,['save','restore'])
++    def test_bad_ledger(self):
++        w=self.br.window=Window(self.root,1<<30)
++        w.db.write_bytes(b'not a database'*30)
++        self.pair()
++        self.assertFalse(self.calls)
++    def test_frozen_debit_on_error(self):
++        w=self.br.window=Window(self.root,512<<20)
++        self.c.service.engine.session_file=mock.Mock(side_effect=PermissionError())
++        self.pair()
++        self.assertIsNone(w.reserve(130<<20))
++    def test_exchange_tracker(self):
++        from serve.server import ConvCacheLog
++        log=ConvCacheLog()
++        path=self.root/'fixture.log'
++        path.write_bytes(b'')
++        base=log.poll(path,0)
++        data=(b'strata serve: conversation cache: parked 4 tokens by host K/V exchange; parked=1 bytes=777 snapshot_bytes=777\n'
++              b'strata serve: conversation cache: restored 999 tokens (live) in 12.4 ms; parked=1 bytes=777\n')
++        path.write_bytes(data[:-1])
++        partial=log.poll(path,0)
++        self.assertEqual(partial['restores'],0)
++        path.write_bytes(data)
++        now=log.poll(path,0)
++        self.assertEqual((now['parks'],now['restores'],now['last_tokens']),(1,1,999))
++        self.assertEqual((now['exchange_tokens'],now['exchange_park'],now['exchange_prior_restores']),(4,1,0))
++        self.turn(self.A)
++        dep=(self.c.manual_ticket,base)
++        with mock.patch.object(self.c,'_park_stats',return_value=now):
++            self.assertIsNone(self.c._park_hint(dep,[1,2,3,4],()))
++            self.c.exchange=True
++            self.assertTrue(self.c._park_hint(dep,[1,2,3,4],()))
++            self.assertFalse(self.c._park_hint(dep,[9,2,3,4],()))
++            self.assertIsNone(self.c._park_hint(dep,[1,2,3],()))
++            for field in ('parks','restores','exchange_park','exchange_prior_restores','evictions'):
++                changed=dict(now)
++                changed[field]+=1
++                with mock.patch.object(self.c,'_park_stats',return_value=changed):
++                    self.assertIsNone(self.c._park_hint(dep,[1,2,3,4],()))
++            now['refused_total']+=1
++            self.assertFalse(self.c._park_hint(dep,[1,2,3,4],()))
++
++    def test_ordinary_park_evicting_unrelated(self):
++        self.turn(self.A)
++        base=dict(parks=3,restores=0,evictions=1,refused_total=0,parked=1)
++        dep=(self.c.manual_ticket,base)
++        now=dict(base,parks=4,evictions=2,last_event='parked',last_tokens=3)
++        with mock.patch.object(self.c,'_park_stats',return_value=now):
++            self.assertIsNone(self.c._park_hint(dep,[1,2,3],()))
++            self.c.exchange=True
++            self.assertTrue(self.c._park_hint(dep,[1,2,3],()))
++            now['parked']=2
++            self.assertIsNone(self.c._park_hint(dep,[1,2,3],()))
++
++    def test_exchange_prefers_child_in_ram(self):
++        self.c.exchange=True
++        self.pair()
++        self.turn(self.A)
++        self.calls.clear()
++        with mock.patch.object(self.c,'_park_hint',return_value=True):
++            self.turn(self.B,[3,4,5,6])
++        self.assertNotIn('restore',self.calls)
++
++    def test_exchange_without_pressure(self):
++        self.c.exchange=True
++        self.c.budget=1300
++        with mock.patch('serve.session_cache.available_mib',return_value=10000):
++            self.turn(self.A,[1]*35000)
++            self.turn(self.B,[2]*35000)
++        self.assertEqual(self.br.count,0)
++
++    def test_double_reserve(self):
++        self.c.exchange=True
++        self.c.budget=1536
++        self.c.service.engine.delta_capture=True
++        self.c.floor=2560
++        self.c.store.last_lookup='no_index'
++        self.c.store.writer=mock.Mock()
++        self.c.store.writer.pending.return_value=None
++        t=(digest(self.A),77516,'exact',False)
++        try:
++            with mock.patch('serve.session_cache.available_mib',return_value=4300):
++                self.assertFalse(self.c._pressure(77516))
++                self.assertFalse(self.c._early_capture(t))
++            with mock.patch('serve.session_cache.available_mib',return_value=6000):
++                self.assertTrue(self.c._early_capture(t))
++        finally:
++            self.c.store.writer=None

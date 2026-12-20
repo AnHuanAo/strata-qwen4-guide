@@ -1,0 +1,344 @@
+{
+  "head": "423943b60bfdeb528a0eed41f30a4675ba96dafd",
+  "base": "eb6613fa60b2cf8ce565bd240950988ff67baf22",
+  "tools_check": {
+    "suite": [
+      {
+        "step": "py-tests",
+        "status": "not run",
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 0.0
+      },
+      {
+        "step": "py-tools",
+        "status": "not run",
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 0.0
+      },
+      {
+        "step": "py-optional",
+        "status": "not run",
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 0.0
+      },
+      {
+        "step": "py-serve",
+        "status": "not run",
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 0.0
+      },
+      {
+        "step": "cmake-cpu",
+        "status": "passed",
+        "passed": 222,
+        "failed": 0,
+        "skipped": 5,
+        "seconds": 295.0
+      },
+      {
+        "step": "hip-compile",
+        "status": "not run",
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 0.0
+      },
+      {
+        "step": "cmake-metal",
+        "status": "not run",
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 0.0
+      },
+      {
+        "step": "docs",
+        "status": "passed",
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 35.9
+      },
+      {
+        "step": "host-typecheck",
+        "status": "passed",
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 9.0
+      },
+      {
+        "step": "host-test",
+        "status": "failed",
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 1800.7
+      },
+      {
+        "step": "host-build",
+        "status": "passed",
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 11.4
+      },
+      {
+        "step": "snapshot",
+        "status": "not run",
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 0.0
+      },
+      {
+        "step": "app-gate",
+        "status": "not run",
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 0.0
+      }
+    ],
+    "cuda": [
+      {
+        "step": "cuda-compile",
+        "status": "passed",
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 801.8
+      }
+    ],
+    "snap": [
+      {
+        "step": "snapshot",
+        "status": "failed",
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 900.6
+      }
+    ],
+    "python": [
+      {
+        "step": "py-tests",
+        "status": "failed",
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 3600.6
+      },
+      {
+        "step": "py-serve",
+        "status": "failed",
+        "passed": 2864,
+        "failed": 1,
+        "skipped": 73,
+        "seconds": 1240.8
+      },
+      {
+        "step": "py-tools",
+        "status": "failed",
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 1200.7
+      },
+      {
+        "step": "py-optional",
+        "status": "not run",
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 0.0
+      },
+      {
+        "step": "app-gate",
+        "status": "passed",
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 284.8
+      }
+    ],
+    "optional": [
+      {
+        "step": "py-optional",
+        "status": "not run",
+        "passed": 0,
+        "failed": 0,
+        "skipped": 1,
+        "seconds": 0.9
+      }
+    ],
+    "linhost": [
+      {
+        "step": "host-typecheck",
+        "status": "passed",
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 6.4
+      },
+      {
+        "step": "host-test",
+        "status": "passed",
+        "passed": 2719,
+        "failed": 0,
+        "skipped": 153,
+        "seconds": 71.2
+      },
+      {
+        "step": "host-build",
+        "status": "passed",
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 4.4
+      },
+      {
+        "step": "snapshot",
+        "status": "passed",
+        "passed": 80,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 617.5
+      }
+    ],
+    "linchecks": [
+      {
+        "step": "py-tests",
+        "status": "failed",
+        "passed": 6719,
+        "failed": 2,
+        "skipped": 84,
+        "seconds": 3279.6
+      },
+      {
+        "step": "py-serve",
+        "status": "passed",
+        "passed": 2911,
+        "failed": 0,
+        "skipped": 27,
+        "seconds": 955.6
+      },
+      {
+        "step": "py-tools",
+        "status": "failed",
+        "passed": 2936,
+        "failed": 1,
+        "skipped": 30,
+        "seconds": 558.2
+      },
+      {
+        "step": "app-gate",
+        "status": "passed",
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 102.3
+      }
+    ]
+  },
+  "win_python": {
+    "collection": 6803,
+    "before_timeout": {
+      ".": 5746,
+      "s": 181,
+      "F": 30
+    },
+    "controlled_retry": 23,
+    "same_failed_cases_and_exception_types": true,
+    "controlled_failures": {
+      "test_bench": 1,
+      "test_bench_commit_checkout_6312": 5,
+      "test_docker_src_context": 1,
+      "test_handover_checkout_0225": 3,
+      "test_launch_tui": 1,
+      "test_monitor_bundle": 1,
+      "test_qwen4_fresh_install": 8,
+      "test_recipes": 1,
+      "test_sycl_build_script": 2
+    },
+    "remaining_files": {
+      "tests": 2506,
+      "failures": 3,
+      "errors": 0,
+      "skipped": 2
+    },
+    "remaining_failure_groups": {
+      "test_tuiqa_monitor": 3
+    },
+    "tail_reproduced_on_parent": true
+  },
+  "win_tools": {
+    "same_failed_cases_and_exception_types": true,
+    "controlled_failures": {
+      "test_qwen4_gsq_rco": 1,
+      "test_qwen4_intel_tiers": 1,
+      "test_qwen4_offered_builds": 1,
+      "test_setup_qwen4": 1,
+      "test_setup_update_pull": 17
+    },
+    "continuation": {
+      "tests": 482,
+      "errors": 0,
+      "failures": 0,
+      "skipped": 32
+    }
+  },
+  "win_snapshot": {
+    "continuation": {
+      "tests": 429,
+      "errors": 0,
+      "failures": 0,
+      "skipped": 0
+    }
+  },
+  "windows_host": {
+    "hostretry/test.log": {
+      "tests": 2865,
+      "pass": 2678,
+      "fail": 32,
+      "cancelled": 0,
+      "skipped": 155,
+      "todo": 0
+    },
+    "hostgit/test.log": {
+      "tests": 2872,
+      "pass": 2711,
+      "fail": 6,
+      "cancelled": 0,
+      "skipped": 155,
+      "todo": 0
+    },
+    "locale/normal.log": {
+      "tests": 23,
+      "pass": 17,
+      "fail": 6,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0
+    },
+    "locale/no-navigator.log": {
+      "tests": 23,
+      "pass": 21,
+      "fail": 2,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0
+    }
+  },
+  "abort_failure_reproduced_on_parent": true,
+  "host_tree_same_at_base_and_head": "86a0cef6769142ec5d5309aef9d491a60f879e5b",
+  "ready_for_final_report": true
+}

@@ -1,0 +1,5 @@
+profile,stage,input,reused,prompt_ms,decode_ms,generated,finish,wall_s,marker,retry_events,skips,parks,restores
+A,one,5809,0,9200.1,1530.5,15,stop,10.75,1,0,0,0,0
+B,one,5809,0,6107.8,433.0,7,stop,6.547,1,0,0,1,0
+A,two,5809,4096,2398.4,487.9,7,stop,2.89,1,1,0,1,1
+B,two,5809,4096,2267.2,399.2,7,stop,2.672,1,1,0,1,1

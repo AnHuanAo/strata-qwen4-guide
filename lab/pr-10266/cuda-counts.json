@@ -1,0 +1,52 @@
+[
+  {
+    "run": "guard01",
+    "revision": "pr",
+    "budget": 1024,
+    "sha": "9c676971f010d3eb75f155167d001e7c3d7d7f9e18cd040849d9f3c04a873110",
+    "retries": 2,
+    "parks": 3,
+    "restores": 2,
+    "refused_total": 0,
+    "refused": {}
+  },
+  {
+    "run": "tight01",
+    "revision": "pr",
+    "budget": 500,
+    "sha": "9c676971f010d3eb75f155167d001e7c3d7d7f9e18cd040849d9f3c04a873110",
+    "retries": 1,
+    "parks": 2,
+    "restores": 1,
+    "refused_total": 1,
+    "refused": {
+      "budget": 1
+    }
+  },
+  {
+    "run": "ref1024",
+    "revision": "base",
+    "budget": 1024,
+    "sha": "de9454c37b411983b72732ef9d82c12c7636f963d0ab1929729d2ef5d5b62dbd",
+    "retries": 2,
+    "parks": 3,
+    "restores": 2,
+    "refused_total": 2,
+    "refused": {
+      "budget": 2
+    }
+  },
+  {
+    "run": "ref500",
+    "revision": "base",
+    "budget": 500,
+    "sha": "de9454c37b411983b72732ef9d82c12c7636f963d0ab1929729d2ef5d5b62dbd",
+    "retries": 1,
+    "parks": 2,
+    "restores": 1,
+    "refused_total": 2,
+    "refused": {
+      "budget": 2
+    }
+  }
+]

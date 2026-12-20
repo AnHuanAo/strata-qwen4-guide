@@ -1,0 +1,27 @@
+[
+  {
+    "file": "serve/session_cache.py",
+    "base": "736b223c308f9bbe18fb73fb1a648a0e8b972b0c26db8004c8982998def5c01c",
+    "candidate": "a6ed925c309799982396b840d8bcba2306da4af06279a9172d41049f16d23fb1"
+  },
+  {
+    "file": "serve/server.py",
+    "base": "4fa1c259cd78528c8645d734724fb144986abe419e7c7dc46930f0414f9b9e98",
+    "candidate": "c4a6892cb972bdf792acd7c46807d6554153561a98768a019d6260436c84788b"
+  },
+  {
+    "file": "serve/switch_io.py",
+    "base": "bf46057c004e2c2006c2509f2136f9299d807328e4a4db4920c2f22efec04907",
+    "candidate": "fefbe0fd1b1c69d19c6c7ad2a61e65ca91a186d20befdb2193426c2de0f6db05"
+  },
+  {
+    "file": "serve/agent_checkpoint.py",
+    "base": null,
+    "candidate": "0bee5ff3a9bf423c7818b1c399379f78402882f9f1feda5ccf4c10ff8d57ca07"
+  },
+  {
+    "file": "tests/test_agent_checkpoint.py",
+    "base": null,
+    "candidate": "09c068c06f404f6b1a43acadbb05be45ba0a011529e5f5066cec615a7ca222d5"
+  }
+]

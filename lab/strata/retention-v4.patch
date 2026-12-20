@@ -1,0 +1,164 @@
+diff --git a/engine/src/program/checkpoint_policy.hpp b/engine/src/program/checkpoint_policy.hpp
+new file mode 100644
+--- /dev/null
++++ b/engine/src/program/checkpoint_policy.hpp
+@@ -0,0 +1,62 @@
++#pragma once
++#include <cstdint>
++#include <cstdlib>
++#include <memory>
++#include <vector>
++namespace strata::program::experiment {
++inline bool enabled(const char* key) {
++    const char* value = std::getenv(key);
++    return value && value[0] == '1' && !value[1];
++}
++inline int64_t common(const std::vector<int32_t>& a, const std::vector<int64_t>& b) {
++    size_t i = 0;
++    while (i < a.size() && i < b.size() && a[i] == b[i]) ++i;
++    return static_cast<int64_t>(i);
++}
++inline size_t interior(const std::vector<int64_t>& lengths, int64_t target, const bool* tail = nullptr) {
++    size_t result = lengths.size();
++    if (target <= 0) return result;
++    int64_t distance = target / 2;
++    for (size_t i = 1; i + 1 < lengths.size(); ++i) {
++        if (tail && tail[i]) continue;
++        // Chunk boundaries can overshoot the ideal interval. Prefer the shorter cut on ties.
++        const int64_t delta = std::abs(lengths[i] - target);
++        if (delta < distance) {
++            distance = delta;
++            result = i;
++        }
++    }
++    return result;
++}
++
++// The caller appends the newest state just before eviction. Leave at least one
++// unprotected interior point and never override explicit pins or tail priority.
++inline void protect(const std::vector<int64_t>& lengths, int64_t capacity, int64_t target,
++                    int64_t period, const bool* tail, std::unique_ptr<bool[]>& pins) {
++    if (pins || capacity < 3 || period <= 0 || target < period ||
++        lengths.size() <= static_cast<size_t>(capacity)) return;
++    const auto middle = interior(lengths, target, tail);
++    if (middle == lengths.size()) return;
++    pins = std::make_unique<bool[]>(lengths.size());
++    pins[middle] = true;
++    if (capacity < 4) return;
++    // A separate short root may leave the first periodic cut unprotected.
++    // Otherwise keep the next cut above the midpoint for a later split.
++    if (middle > 1 && lengths[1] <= target / 2 && lengths[1] >= period &&
++        !(tail && tail[1])) {
++        pins[1] = true;
++    } else {
++        const auto next = middle + 1;
++        if (next + 1 < lengths.size() && !(tail && tail[next]) &&
++            lengths[next] > target && lengths[next] - lengths[middle] <= period)
++            pins[next] = true;
++    }
++}
++
++inline const char* outcome(int64_t reused, int64_t overlap, bool checkpoints) {
++    if (reused > 0) return "hit";
++    if (overlap < 0) return "live_unknown";
++    if (overlap == 0) return "no_live_prefix";
++    return checkpoints ? "shared_without_restore" : "checkpointing_off";
++}
++}
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -151,6 +151,8 @@
+ #include "strata/program/cuda_stack.hpp"
+ #include "strata/program/logits_selection.hpp"
+ #include "strata/program/conv_cache.hpp"
++#include "root_boundary.hpp"
++#include "checkpoint_policy.hpp"
+ #include "strata/program/split_rules.hpp"
+ #include "strata/program/stage_reserve.hpp"
+ #include "strata/program/split_walk.hpp"
+@@ -17588,6 +17590,9 @@
+             return false;
+         };
+         StageThreads ckpt_threads;   // STRATA_CKPT_THREADS: the later stages' parts of a checkpoint (started on first use)
++        const bool trace_prefix = strata::program::experiment::enabled("STRATA_TRACE_PREFIX");
++        const bool retain_prefix = strata::program::experiment::enabled("STRATA_RETAIN_PREFIX");
++        int64_t retention_target = 0;
+         auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false) -> bool {
+             ckpt_why.clear();
+             if (o.prompt_cache <= 0 || L < 1) return true;
+@@ -17740,11 +17745,17 @@
+                     }
+                 std::vector<int64_t> lens;
+                 for (const ConvCheckpoint& k : checks) lens.push_back((int64_t) k.ids.size());
++                if (retention_target > 0)
++                    strata::program::experiment::protect(lens, o.prompt_cache, retention_target,
++                                                         o.prompt_cache_every, tail_flags.get(), pin_flags);
+                 const size_t victim = o.prompt_cache_spread
+                     ? strata::program::conv_cache::spread_victim(lens.data(), stamps.data(), stamps.size(),
+                                                                  o.prompt_cache, tail_flags.get(), pin_flags.get())
+                     : strata::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache,
+                                                                    tail_flags.get(), pin_flags.get());
++                if (trace_prefix)
++                    std::fprintf(stderr, "prefix-trace evicted=%lld capacity=%lld\n",
++                                 (long long) lens[victim], (long long) o.prompt_cache);
+                 ckpt_pool.give(std::move(checks[victim]));   // (STRATA_CKPT_POOL; else nothing)
+                 checks.erase(checks.begin() + (std::ptrdiff_t) victim);
+             }
+@@ -24579,6 +24590,11 @@
+                              n_checks == 1 ? "" : "s", n_parked, n_parked == 1 ? "" : "s", n_slots,
+                              n_slots == 1 ? "" : "s", n_running, n_running == 1 ? "" : "s");
+             }
++            retention_target = retain_prefix && req_ckpt && req_pin <= 0 && !multi_gpu &&
++                               o.prompt_cache >= 3 && o.prompt_cache_every > 0 && n / 2 >= o.prompt_cache_every
++                               ? n / 2 : 0;
++            const int64_t prior_common = trace_prefix && live_ok
++                ? strata::program::experiment::common(live, ids) : -1;
+             int64_t resume = 0;
+             bool from_live = false;
+ #ifdef STRATA_WITH_LOOP
+@@ -24593,6 +24609,9 @@
+                         from_live = false;
+                     }
+             }
++            if (trace_prefix)
++                std::fprintf(stderr, "prefix-trace live_lcp=%lld local_candidate=%lld capacity=%lld\n",
++                             (long long) prior_common, (long long) resume, (long long) o.prompt_cache);
+             // STRATA_SLOT_CKPT_MOVE: a turn checkpoint a batch admission moved into its slot is still one of the main
+             // session's while the main session holds its tokens (the cells below it are the ones it was taken over):
+             // it is restored there as one of `checks` would be (lent_slot: the slot that keeps it).  moved_in: the length
+@@ -24688,6 +24707,8 @@
+ #else
+             const auto parked = conversations.best(ids, req_imgs, want_cvec);
+ #endif
++            if (trace_prefix)
++                std::fprintf(stderr, "prefix-trace parked_candidate=%lld\n", (long long) parked.tokens);
+             // STRATA_SLOT_READ (opt-in: =1, with STRATA_PIPED_MTP; asked for by the server with slot_read=1, which then
+             // takes DONE and BADM without a token): the next turn of the conversation an idle slot holds is read IN
+             // that slot - its new tokens as rows of the slot's own windows in the pipelined groups, all kept - instead
+@@ -27831,6 +27852,12 @@
+                         if (i >= o.prompt_cache_root) root_at = i;
+                         break;
+                     }
++            if (strata::program::experiment::enabled("STRATA_RETAIN_SYSTEM_ROOT") &&
++                root_at < 0 && req_ckpt && req_pin <= 0 && !multi_gpu && o.prompt_cache >= 2 &&
++                (read_from == 0 || resumed_from0)) {
++                root_at = strata::program::root_checkpoint_boundaries(
++                    ids, last_turn, o.turn_token, o.prompt_cache_root, read_from, true).system_end;
++            }
+             static const bool message_checkpoint = [] {
+                 const char* e = std::getenv("STRATA_CACHE_MESSAGE_BOUNDARY");
+                 return e != nullptr && std::atoi(e) != 0;
+@@ -31446,6 +31473,13 @@
+                 std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);
+             else
+                 std::snprintf(read_txt, sizeof(read_txt), "%lld", (long long) fresh);
++            if (trace_prefix) {
++                std::fprintf(stderr, "prefix-trace reused=%lld outcome=%s target=%lld kept=", (long long) resume,
++                             strata::program::experiment::outcome(resume, prior_common, req_ckpt && o.prompt_cache > 0),
++                             (long long) retention_target);
++                for (const ConvCheckpoint& k : checks) std::fprintf(stderr, "%zu,", k.ids.size());
++                std::fprintf(stderr, "\n");
++            }
+             std::fprintf(stderr, "strata serve: prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), "
+                                  "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s\n",
+                          (long long) n, (long long) resume, read_txt, prompt_ms,
