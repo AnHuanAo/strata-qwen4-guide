@@ -6,6 +6,8 @@ This independent guide targets Qwen4-35B-A3B UD-IQ4_XS on a single local Strata 
 
 ## Start at 32K
 
+For a separate Qwen4 MoE NVFP4 backend, see [Extensa setup and three short requests on an 8 GB RTX 5060 Laptop GPU](docs/extensa.md) (Chinese). The commands below target Strata only.
+
 Check `strata launch --status` for an existing instance. Preview the model, hardware fit, downloads and free space.
 
 ```sh

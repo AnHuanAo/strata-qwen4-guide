@@ -6,6 +6,8 @@
 
 ## 先选一档
 
+已有 Qwen4 MoE NVFP4 权重和匹配的 DFlash2 草稿模型？见 [Extensa 接入与 RTX 5060 Laptop 短测](docs/extensa.md)，包括从 Strata 切换、验证接口和切回原服务的步骤。下表和 `guide.py` 仅用于 Strata。
+
 | 场景 | 档位 | 上下文 | 需要什么 | 你得到什么 |
 |---|---|---:|---|---|
 | 刚装好，先跑通 | **基础 basic** | 32K | Strata Terminal | 自动管理专家和草稿模型，单路文本推理 |
